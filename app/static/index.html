@@ -154,11 +154,11 @@
       <div><label>协议号 (6=TCP)</label><input id="protocol" type="number" min="0" max="255" value="6" /></div>
     </div>
     <div>
-      <button class="primary" onclick="postFlow('first-packet')">试发首包</button>
-      <button class="secondary" onclick="postFlow('continuation-packet')">试发续包</button>
-      <button class="danger" onclick="postFlow('end')">结束该流</button>
+      <button class="primary" onclick="postFormFlow('first-packet')">试发首包</button>
+      <button class="secondary" onclick="postFormFlow('continuation-packet')">试发续包</button>
+      <button class="danger" onclick="postFormFlow('end')">结束该流</button>
     </div>
-    <div class="hint">首包按<em>现行表</em>定桶并钉住出口；续包始终走首包出口，切表也不改变。</div>
+    <div class="hint">首包按<em>现行表</em>定桶并钉住出口；续包始终走首包出口，切表也不改变。同一五元组的首包/续包/结束严格按点击先后串行执行，等待期间仍可试发其他五元组。</div>
     <div id="flowMsg" class="msg"></div>
   </section>
 
@@ -255,30 +255,62 @@ function flowText(flow) {
   return `${flow.src_ip}:${flow.src_port} -> ${flow.dst_ip}:${flow.dst_port} (proto ${flow.protocol})`;
 }
 
-async function postFlow(action) {
+// ---------------------------------------------------------------------------
+// 同一五元组的试流串行队列
+//
+// 背景：结束流与试发首包若被并发派发，首包可能在“结束”之前到达后端而命中旧流，
+// 等结束晚到触发切表后，反而没有按新表建立的新流。因此同一五元组的首包/续包/
+// 结束必须严格按点击先后逐条执行；点击时立即快照五元组，等待期间表单可改、
+// 其他五元组也照常试发。明确失败（HTTP 错误/网络错误）只提示，不中断队列。
+// ---------------------------------------------------------------------------
+const flowQueues = new Map(); // 五元组键 -> 该五元组上一条任务的 Promise
+
+function tupleKeyOf(payload) {
+  return [
+    payload.src_ip, payload.dst_ip,
+    payload.src_port, payload.dst_port, payload.protocol,
+  ].join("|");
+}
+
+function enqueueFlowAction(action, payload) {
+  const key = tupleKeyOf(payload);
+  const previous = flowQueues.get(key) || Promise.resolve();
+  // 无论本次成功或失败都 resolve，保证下一条点击任务仍会按序执行
+  const current = previous
+    .then(() => runFlowAction(action, payload))
+    .catch((err) => show($("flowMsg"), "err", err.message))
+    .finally(() => {
+      if (flowQueues.get(key) === current) flowQueues.delete(key);
+    });
+  flowQueues.set(key, current);
+  return current;
+}
+
+async function runFlowAction(action, payload) {
   const msg = $("flowMsg");
-  try {
-    const data = await api("/api/flows/" + action, tuplePayload());
-    if (action === "end") {
-      const f = data.ended_flow;
-      show(msg, "ok",
-        `已结束流 ${flowText(f)}\n原桶 ${f.bucket} / 出口 ${f.uplink}` +
-        (data.bucket_became_empty ? "\n该桶已变空" : "\n该桶仍有其他活动流") +
-        (data.retry_result ? renderRetry(data.retry_result) : ""));
-    } else {
-      const f = data.flow;
-      const head = action === "first-packet"
-        ? (data.reused_existing_flow ? "该流已存在，按活动流处理\n" : "首包已创建新流\n")
-        : "续包命中既有流\n";
-      show(msg, "ok",
-        head +
-        `${flowText(f)}\n哈希桶 = ${f.bucket}，出口 = ${f.uplink}，累计包数 = ${f.packets}` +
-        (data.retry_result ? renderRetry(data.retry_result) : ""));
-    }
-    refresh();
-  } catch (err) {
-    show(msg, "err", err.message);
+  const data = await api("/api/flows/" + action, payload);
+  if (action === "end") {
+    const f = data.ended_flow;
+    show(msg, "ok",
+      `已结束流 ${flowText(f)}\n原桶 ${f.bucket} / 出口 ${f.uplink}` +
+      (data.bucket_became_empty ? "\n该桶已变空" : "\n该桶仍有其他活动流") +
+      (data.retry_result ? renderRetry(data.retry_result) : ""));
+  } else {
+    const f = data.flow;
+    const head = action === "first-packet"
+      ? (data.reused_existing_flow ? "该流已存在，按活动流处理\n" : "首包已创建新流\n")
+      : "续包命中既有流\n";
+    show(msg, "ok",
+      head +
+      `${flowText(f)}\n哈希桶 = ${f.bucket}，出口 = ${f.uplink}，累计包数 = ${f.packets}` +
+      (data.retry_result ? renderRetry(data.retry_result) : ""));
   }
+  await refresh();
+}
+
+// 表单按钮：点击瞬间快照表单里的五元组，之后表单再改也不影响已排队的操作
+function postFormFlow(action) {
+  enqueueFlowAction(action, tuplePayload());
 }
 
 function renderRetry(r) {
@@ -418,19 +450,12 @@ function renderFlows(state) {
   }
 }
 
-async function postFlowWithTuple(f, action) {
-  try {
-    const data = await api("/api/flows/" + action, {
-      src_ip: f.src_ip, dst_ip: f.dst_ip,
-      src_port: f.src_port, dst_port: f.dst_port, protocol: f.protocol,
-    });
-    show($("flowMsg"), "ok",
-      `已结束流 ${flowText(data.ended_flow)}\n原桶 ${data.ended_flow.bucket} / 出口 ${data.ended_flow.uplink}` +
-      (data.retry_result ? renderRetry(data.retry_result) : ""));
-    refresh();
-  } catch (err) {
-    show($("flowMsg"), "err", err.message);
-  }
+// 活动流列表按钮：用点击时该行记录里的五元组快照，走与表单相同的串行队列
+function postFlowWithTuple(f, action) {
+  enqueueFlowAction(action, {
+    src_ip: f.src_ip, dst_ip: f.dst_ip,
+    src_port: f.src_port, dst_port: f.dst_port, protocol: f.protocol,
+  });
 }
 
 function renderEvents(state) {

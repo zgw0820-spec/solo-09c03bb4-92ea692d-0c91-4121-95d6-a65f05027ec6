@@ -155,3 +155,64 @@ def test_wait_then_auto_switch_integration():
     )
     assert r.json()["applied"] is True
     assert r.json()["replaced_pending"] is False
+
+
+def test_reopen_same_tuple_over_http_when_end_triggers_switch():
+    """HTTP 全链路：只差一个可迁出桶时，按前端修复后的顺序（先结束、后首包）
+    调用同一五元组，首包必须按切表后的新桶表建立新流。"""
+    # 用例间状态隔离：先回到初始份额并清空活动流
+    state = client.get("/api/state").json()
+    for f in state["active_flows"]:
+        client.post("/api/flows/end", json={
+            "src_ip": f["src_ip"], "dst_ip": f["dst_ip"],
+            "src_port": f["src_port"], "dst_port": f["dst_port"], "protocol": f["protocol"],
+        })
+    client.post("/api/adjustments", json={"uplink1": 22, "uplink2": 21, "uplink3": 21})
+
+    u1 = {b["index"] for b in client.get("/api/state").json()["buckets"]
+          if b["uplink"] == "uplink1"}
+    found = {}
+    i = 0
+    while len(found) < 22:
+        p = tuple_payload(i, dst_port=10443)
+        b = hash_bucket((p["src_ip"], p["dst_ip"], p["src_port"], p["dst_port"], p["protocol"]))
+        if b in u1 and b not in found:
+            assert client.post("/api/flows/first-packet", json=p).status_code == 200
+            found[b] = p
+        i += 1
+
+    client.post("/api/adjustments", json={"uplink1": 10, "uplink2": 30, "uplink3": 24})
+    for bucket in sorted(found)[:11]:
+        resp = client.post("/api/flows/end", json=found[bucket])
+        assert resp.json()["retry_result"]["applied"] is False
+    assert client.get("/api/state").json()["pending"]["total_shortfall"] == 1
+
+    last_bucket = sorted(found)[11]
+    target = found[last_bucket]
+
+    # 第一步：结束最后一条占桶流 -> 自动切表
+    end_resp = client.post("/api/flows/end", json=target)
+    assert end_resp.status_code == 200
+    assert end_resp.json()["retry_result"]["applied"] is True
+    table_after_switch = {
+        b["index"]: b["uplink"] for b in client.get("/api/state").json()["buckets"]
+    }
+
+    # 第二步：同一五元组紧跟首包 -> 新流，出口取新表
+    first_resp = client.post("/api/flows/first-packet", json=target)
+    assert first_resp.status_code == 200
+    body = first_resp.json()
+    assert body["reused_existing_flow"] is False
+    flow = body["flow"]
+    assert flow["bucket"] == hash_bucket(
+        (target["src_ip"], target["dst_ip"], target["src_port"],
+         target["dst_port"], target["protocol"])
+    )
+    assert flow["uplink"] == table_after_switch[flow["bucket"]]
+
+    # 续包仍钉住新流的桶与出口
+    cont = client.post("/api/flows/continuation-packet", json=target)
+    assert cont.status_code == 200
+    assert cont.json()["flow"]["bucket"] == flow["bucket"]
+    assert cont.json()["flow"]["uplink"] == flow["uplink"]
+    client.post("/api/flows/end", json=target)

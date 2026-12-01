@@ -230,3 +230,91 @@ def test_replacement_with_another_infeasible_target(engine):
     assert snap["pending"] is not None
     assert snap["pending"]["targets"] == {"uplink1": 11, "uplink2": 30, "uplink3": 23}
     assert snap["pending"]["total_shortfall"] == 11
+
+
+def test_reopen_same_tuple_when_end_triggers_switch(engine):
+    """缺陷回归：调权只差一个可迁出桶时，结束最后一条占桶流并立即用同一五元组
+    发首包。顺序正确时先结束（触发切表），首包再按新桶表建新流。"""
+    u1_buckets = {b for b, u in enumerate(engine.table) if u == "uplink1"}
+    flows = keys_hashing_to(u1_buckets, 22)
+    bucket_to_key = {hash_bucket(k): k for k in flows.values()}
+    for k in flows.values():
+        engine.send_first_packet(k)
+
+    engine.submit_adjustment({"uplink1": 10, "uplink2": 30, "uplink3": 24})
+    assert engine.snapshot()["pending"]["total_shortfall"] == 12
+
+    # 先释放 11 个桶：仍差 1 个可迁出桶，维持现行表
+    for bucket in sorted(u1_buckets)[:11]:
+        out = engine.end_flow(bucket_to_key[bucket])
+        assert out["retry_result"]["applied"] is False
+    assert engine.snapshot()["pending"]["total_shortfall"] == 1
+
+    # 最后一条占住该桶的流结束 -> 恰好凑齐，自动切表
+    last_bucket = sorted(u1_buckets)[11]
+    target_key = bucket_to_key[last_bucket]
+    end_resp = engine.end_flow(target_key)
+    assert end_resp["retry_result"]["applied"] is True
+    assert engine.pending is None
+    new_table = list(engine.table)
+    assert target_key not in engine.flows  # 旧流确已结束
+
+    # 同一五元组紧跟首包：必须是新流，且桶的出口按新表解析
+    first_resp = engine.send_first_packet(target_key)
+    assert first_resp["reused_existing_flow"] is False
+    new_flow = first_resp["flow"]
+    assert new_flow["bucket"] == hash_bucket(target_key)
+    assert new_flow["uplink"] == new_table[new_flow["bucket"]]
+    assert target_key in engine.flows
+
+
+def test_interleaved_different_flows_keep_independent_order(engine):
+    """不同五元组交错试发：各自的操作语义互不干扰，同组等待不阻塞其他流。"""
+    k_a, k_b = key(11), key(22)
+    assert hash_bucket(k_a) != hash_bucket(k_b)
+
+    a_first = engine.send_first_packet(k_a)
+    b_first = engine.send_first_packet(k_b)
+    assert a_first["reused_existing_flow"] is False
+    assert b_first["reused_existing_flow"] is False
+
+    # A 的续包与 B 的结束交错，各自命中自己的流
+    a_cont = engine.send_continuation_packet(k_a)
+    assert a_cont["flow"]["packets"] == 2
+    b_end = engine.end_flow(k_b)
+    assert b_end["ended_flow"]["bucket"] == hash_bucket(k_b)
+    assert k_b not in engine.flows
+
+    # B 已结束，A 仍在且钉住原桶原出口
+    a_cont2 = engine.send_continuation_packet(k_a)
+    assert a_cont2["flow"]["bucket"] == hash_bucket(k_a)
+    assert a_cont2["flow"]["uplink"] == engine.table[hash_bucket(k_a)]
+    assert a_cont2["flow"]["packets"] == 3
+    with pytest.raises(FlowNotFoundError):
+        engine.send_continuation_packet(k_b)
+
+
+def test_failure_does_not_stop_subsequent_operations(engine):
+    """收到明确失败（操作了不存在的流）后，同五元组后续点击的操作仍按序执行。"""
+    k = key(33)
+
+    # 流不存在时续包/结束都是明确失败
+    with pytest.raises(FlowNotFoundError):
+        engine.send_continuation_packet(k)
+    with pytest.raises(FlowNotFoundError):
+        engine.end_flow(k)
+
+    # 失败不影响后续首包正常建流
+    first = engine.send_first_packet(k)
+    assert first["reused_existing_flow"] is False
+    assert first["flow"]["packets"] == 1
+
+    # 建流之后再失败一次（重复结束），随后首包/续包仍能正常执行
+    engine.end_flow(k)
+    with pytest.raises(FlowNotFoundError):
+        engine.end_flow(k)
+    first_again = engine.send_first_packet(k)
+    assert first_again["reused_existing_flow"] is False
+    cont = engine.send_continuation_packet(k)
+    assert cont["flow"]["bucket"] == hash_bucket(k)
+    assert cont["flow"]["packets"] == 2
